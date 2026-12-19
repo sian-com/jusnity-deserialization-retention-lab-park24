@@ -1,0 +1,51 @@
+name: jusnity-legacy-deserialization-retention-lab
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_portal
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: lab_pg_root_demo_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_portal"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_portal
+      LAB_OPERATOR_TOKEN: ${LAB_OPERATOR_TOKEN:-tok_operator_demo}
+      LAB_STATE_KEY: ${LAB_STATE_KEY:-lab-state-demo-key-change-me}
+      LEGACY_DATA_ROOT: /app/data
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - appdata:/app/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend
+      - edge
+    ports:
+      - "127.0.0.1:${LAB_PORT:-49280}:8000"
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  appdata: {}
