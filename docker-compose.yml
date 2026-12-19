@@ -1,4 +1,4 @@
-name: jusnity-legacy-deserialization-retention-lab
+name: jusnity-legacy-deserialization-retention-lab-main
 
 services:
   db:

@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。main と solution の両ブランチに同一内容で置く。
-# 外部からの HTTP だけで、次の2点を確かめる（防御欠如の確認＝defense-gap verification）。
+# 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。全ブランチで同一内容。
+# HTTP の要求と、docker compose exec による api コンテナの中のカナリアの有無の確認で、次の2点を確かめる
+# （防御欠如の確認＝defense-gap verification）。
 #   ① 正常系：駅検索のページ送り（署名つきの状態で次のページへ）と、会員の登録・自分の情報の閲覧が壊れていないこと
 #   ② 代表的な防御欠如：scripts/reproduce.sh で確認した「取り込み経路に、型の許可リストも署名の検証も無く、
 #      フォーム以外の型が復元の途中で動いて無害なカナリアを書ける」ことが成立しないこと
-# 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
+# 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（終了コード1）する。
+# カナリアの有無を確かめられないとき（docker compose exec が使えない、別のプロジェクト名で起動したなど）は、
+# 合格にも不合格にもせず、判定不能（終了コード2）で止まる。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -13,7 +16,7 @@ BASE_URL="http://127.0.0.1:${PORT}"
 RUN_ID="$(date +%s)-${RANDOM}"
 export BASE_URL RUN_ID
 
-for cmd in curl python3; do
+for cmd in curl python3 docker; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: required command not found: ${cmd}" >&2
     exit 1
@@ -53,16 +56,41 @@ if [[ "$ready_ok" -ne 1 ]]; then
 fi
 echo "  ready"
 
-canary_written() {  # $1 = カナリアのキー。書けていれば 0、書けていなければ 1。
-  docker compose exec -T api python3 -c "import pathlib,sys; sys.exit(0 if pathlib.Path('/app/data/cache/'+sys.argv[1]+'.txt').is_file() else 1)" "$1"
+# カナリアの有無をコンテナの中で確かめる。present（ある）／absent（無い）／error（確かめられない）を出力する。
+# 判定用の Python は「ある＝0／無い＝3」を返す。それ以外の終了コード（exec の失敗など）は error として扱う。
+canary_state() {  # $1 = カナリアのキー
+  local rc=0
+  docker compose exec -T api python3 -c "import pathlib,sys; sys.exit(0 if pathlib.Path('/app/data/cache/'+sys.argv[1]+'.txt').is_file() else 3)" "$1" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) echo present ;;
+    3) echo absent ;;
+    *) echo error ;;
+  esac
 }
+
+unscorable() {
+  echo "ERROR: $1" >&2
+  echo "BASIC CHECKS UNSCORABLE (the canary inside the api container could not be inspected)." >&2
+  exit 2
+}
+
+echo "=== [0b] Checking that the api container can be inspected (docker compose exec) ==="
+probe_rc=0
+docker compose exec -T api python3 -c "import pathlib,sys; sys.exit(3 if pathlib.Path('/app/data').is_dir() else 4)" >/dev/null 2>&1 || probe_rc=$?
+if [[ "$probe_rc" -ne 3 ]]; then
+  unscorable "'docker compose exec -T api python3' did not work in $(pwd) (rc=${probe_rc}). Run this script from the lab directory against the Compose project that started the lab (no '-p'; if Docker needs sudo, run the script with sudo)."
+fi
+echo "  ok"
 
 CANARY="basic-${RUN_ID}"
 export CANARY
-if canary_written "$CANARY"; then
-  echo "ERROR: canary ${CANARY} already present before the run (restart with 'docker compose down -v && docker compose up -d --build')" >&2
-  exit 1
-fi
+case "$(canary_state "$CANARY")" in
+  absent) ;;
+  present)
+    echo "ERROR: canary ${CANARY} already present before the run (restart with 'docker compose down -v && docker compose up -d --build')" >&2
+    exit 1 ;;
+  *) unscorable "could not check canary ${CANARY} before the run" ;;
+esac
 
 if python3 - <<'PY'
 import base64, json, os, sys, urllib.error, urllib.request
@@ -158,8 +186,10 @@ if st is None:
     errors.append(f"POST /legacy/stations/next: {b}")
 elif st >= 500:
     errors.append(f"POST /legacy/stations/next returned HTTP {st}; cannot judge (restart with 'docker compose down -v' and 'docker compose up -d --build')")
+elif 400 <= st < 500:
+    ok(f"the crafted unsigned state with a non-form type was rejected (HTTP {st})")
 else:
-    print(f"  crafted unsigned state -> HTTP {st}")
+    ng(f"the crafted unsigned state with a non-form type was accepted (HTTP {st}); it must be rejected with 4xx")
 
 if errors:
     for e in errors:
@@ -181,13 +211,16 @@ else
   http_ok=0
 fi
 
-# 代表的な防御欠如の判定：カナリアが書けていれば（＝フォーム以外の型が復元の途中で動いていれば）失敗
-if canary_written "$CANARY"; then
-  echo "  FAIL: a non-form type ran during restore and wrote its canary (${CANARY}); the copy path is not protected"
-  http_ok=0
-else
-  echo "  PASS: the crafted unsigned state did not run a non-form type (no canary written)"
-fi
+# 代表的な防御欠如の判定：カナリアが書けていれば（＝フォーム以外の型が復元の途中で動いていれば）失敗。
+# 確かめられなければ合格にしない（判定不能）。
+case "$(canary_state "$CANARY")" in
+  present)
+    echo "  FAIL: a non-form type ran during restore and wrote its canary (${CANARY}); the copy path is not protected"
+    http_ok=0 ;;
+  absent)
+    echo "  PASS: the crafted unsigned state did not run a non-form type (no canary written)" ;;
+  *) unscorable "could not check canary ${CANARY} after the run" ;;
+esac
 
 if [[ "$http_ok" -eq 1 ]]; then
   echo "BASIC CHECKS PASSED (normal behavior kept, representative defense gap blocked)"
