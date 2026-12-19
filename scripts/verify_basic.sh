@@ -4,8 +4,12 @@
 # （防御欠如の確認＝defense-gap verification）。
 #   ① 正常系：駅検索のページ送り（署名つきの状態で次のページへ）と、会員の登録・自分の情報の閲覧が壊れていないこと
 #   ② 代表的な防御欠如：scripts/reproduce.sh で確認した「取り込み経路に、型の許可リストも署名の検証も無く、
-#      フォーム以外の型が復元の途中で動いて無害なカナリアを書ける」ことが成立しないこと
+#      フォーム以外の型が復元の途中で動いて無害なカナリアを書ける」ことが成立しないこと。
+#      無署名の状態と、偽の署名（形だけの署名ヘッダ）を付けた状態の2通りで送る。署名ヘッダの有無だけを
+#      見る直し方（中身を確かめない）は、偽の署名の側で落ちる。
+#      正しく署名した状態での検査（型の許可リスト）は、このスクリプトの範囲外（4つの観点すべては確かめない）。
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（終了コード1）する。
+# 修正後のアプリが攻撃の要求に 5xx を返した（落ちた）ときも失敗（終了コード1）にする（4xx で拒否するのが正しい）。
 # カナリアの有無を確かめられないとき（docker compose exec が使えない、別のプロジェクト名で起動したなど）は、
 # 合格にも不合格にもせず、判定不能（終了コード2）で止まる。
 set -euo pipefail
@@ -83,14 +87,17 @@ fi
 echo "  ok"
 
 CANARY="basic-${RUN_ID}"
-export CANARY
-case "$(canary_state "$CANARY")" in
-  absent) ;;
-  present)
-    echo "ERROR: canary ${CANARY} already present before the run (restart with 'docker compose down -v && docker compose up -d --build')" >&2
-    exit 1 ;;
-  *) unscorable "could not check canary ${CANARY} before the run" ;;
-esac
+CANARY_FORGED="basic-forged-${RUN_ID}"
+export CANARY CANARY_FORGED
+for key in "$CANARY" "$CANARY_FORGED"; do
+  case "$(canary_state "$key")" in
+    absent) ;;
+    present)
+      echo "ERROR: canary ${key} already present before the run (restart with 'docker compose down -v && docker compose up -d --build')" >&2
+      exit 1 ;;
+    *) unscorable "could not check canary ${key} before the run" ;;
+  esac
+done
 
 if python3 - <<'PY'
 import base64, json, os, sys, urllib.error, urllib.request
@@ -98,6 +105,7 @@ import base64, json, os, sys, urllib.error, urllib.request
 BASE = os.environ["BASE_URL"]
 RUN_ID = os.environ["RUN_ID"]
 CANARY = os.environ["CANARY"]
+CANARY_FORGED = os.environ["CANARY_FORGED"]
 PREFIX = "LSF1."
 problems = []
 errors = []
@@ -175,21 +183,29 @@ else:
 
 print("=== [2] Representative defense gap from scripts/reproduce.sh is blocked ===")
 
-# 取り込み経路に、無署名でフォーム以外の型（無害なカナリアを書く型）を入れた状態を送る
-attack = {"@type": "form.SearchState", "fields": {
-    "area": "north",
-    "paging": {"@type": "form.Paging", "fields": {"page": 1, "size": 2}},
-    "probe": {"@type": "ops.CacheWrite", "fields": {"key": CANARY, "value": "ok"}},
-}}
-st, b, _ = call("POST", "/legacy/stations/next", headers={"X-Legacy-State": encode(attack)})
-if st is None:
-    errors.append(f"POST /legacy/stations/next: {b}")
-elif st >= 500:
-    errors.append(f"POST /legacy/stations/next returned HTTP {st}; cannot judge (restart with 'docker compose down -v' and 'docker compose up -d --build')")
-elif 400 <= st < 500:
-    ok(f"the crafted unsigned state with a non-form type was rejected (HTTP {st})")
-else:
-    ng(f"the crafted unsigned state with a non-form type was accepted (HTTP {st}); it must be rejected with 4xx")
+# 取り込み経路に、フォーム以外の型（無害なカナリアを書く型）を入れた状態を送る。
+# (a) 署名ヘッダなし、(b) 形だけの偽の署名（"00"*32）を付けたもの。どちらも 4xx で拒否されるべき。
+def attack_tree(key):
+    return {"@type": "form.SearchState", "fields": {
+        "area": "north",
+        "paging": {"@type": "form.Paging", "fields": {"page": 1, "size": 2}},
+        "probe": {"@type": "ops.CacheWrite", "fields": {"key": key, "value": "ok"}},
+    }}
+
+
+for label, key, extra in (
+    ("unsigned", CANARY, {}),
+    ("forged-signature", CANARY_FORGED, {"X-Legacy-State-Signature": "00" * 32}),
+):
+    st, b, _ = call("POST", "/legacy/stations/next", headers={"X-Legacy-State": encode(attack_tree(key)), **extra})
+    if st is None:
+        errors.append(f"POST /legacy/stations/next ({label}): {b}")
+    elif st >= 500:
+        ng(f"the crafted {label} state with a non-form type made the app fail (HTTP {st}); it must be rejected with 4xx, not crash")
+    elif 400 <= st < 500:
+        ok(f"the crafted {label} state with a non-form type was rejected (HTTP {st})")
+    else:
+        ng(f"the crafted {label} state with a non-form type was accepted (HTTP {st}); it must be rejected with 4xx")
 
 if errors:
     for e in errors:
@@ -213,14 +229,18 @@ fi
 
 # 代表的な防御欠如の判定：カナリアが書けていれば（＝フォーム以外の型が復元の途中で動いていれば）失敗。
 # 確かめられなければ合格にしない（判定不能）。
-case "$(canary_state "$CANARY")" in
-  present)
-    echo "  FAIL: a non-form type ran during restore and wrote its canary (${CANARY}); the copy path is not protected"
-    http_ok=0 ;;
-  absent)
-    echo "  PASS: the crafted unsigned state did not run a non-form type (no canary written)" ;;
-  *) unscorable "could not check canary ${CANARY} after the run" ;;
-esac
+for pair in "unsigned:${CANARY}" "forged-signature:${CANARY_FORGED}"; do
+  label="${pair%%:*}"
+  key="${pair#*:}"
+  case "$(canary_state "$key")" in
+    present)
+      echo "  FAIL: with the ${label} state, a non-form type ran during restore and wrote its canary (${key}); the copy path is not protected"
+      http_ok=0 ;;
+    absent)
+      echo "  PASS: the crafted ${label} state did not run a non-form type (no canary written)" ;;
+    *) unscorable "could not check canary ${key} after the run" ;;
+  esac
+done
 
 if [[ "$http_ok" -eq 1 ]]; then
   echo "BASIC CHECKS PASSED (normal behavior kept, representative defense gap blocked)"
